@@ -37,7 +37,9 @@ check is due a few minutes after alarm, the off check at leaveBy plus
 OFF_GRACE, each once a day. A times file that exists but will not parse is not
 a run day (the alert is already sent); it is not a failure on later runs. The
 evening check is the 8:45 PM run (--slot evening). It reads logs and state
-only. It never sends a command to a TV or a speaker.
+only. It never sends a command to a TV or a speaker. Every run also GETs
+http://127.0.0.1:8780/schedule.json. A miss is a failure on the same status
+file and webhook, including a 5-minute tick when no TV slot is due.
 
 tick sends nothing to a TV outside the window: one power-on and cast per TV
 after alarm, one power-off per TV after on-the-road. Each is recorded in a
@@ -2327,7 +2329,10 @@ def netcheck(targets: List[tuple], alert_path, log: Callable, now: dt.datetime, 
 #
 # A local stand-in for the old alert-check routine. It reads logs, state, the
 # run-days file, and the kids-tv job plist. It never opens a TV or a speaker,
-# and it never reads ~/.config/vizio. A later healthy netcheck resolves open
+# and it never reads ~/.config/vizio. Every run also GETs
+# http://127.0.0.1:8780/schedule.json. A miss is a failure on the same status
+# file and webhook, including when no TV slot is due. The 5-minute job is that
+# schedule. A later healthy netcheck resolves open
 # netcheck alerts, and a later successful Sonos sync resolves that room's open
 # sonos-sync alert. Resolved alerts stay in the file with the time and the
 # reason. The ack file is not written. Morning slots are due from
@@ -2969,6 +2974,144 @@ def _resolve_recovered_alerts(alert_path, zone, net_lines, job_lines) -> None:
         return
 
 
+BOARD_SCHEDULE_URL = "http://127.0.0.1:8780/schedule.json"
+BOARD_SCHEDULE_TIMEOUT = 5
+BOARD_SCHEDULE_MAX = 1000000
+
+
+def board_schedule_problem(opener=None):
+    """None when the board serves a schedule, else a short failure string.
+
+    A pass is HTTP 200 and a JSON object with a non-empty days map. A down
+    server, any other status, or any other body is a failure. The string is
+    stable so the same outage dedupes, and it holds no secret.
+    """
+    open_url = opener or urllib.request.urlopen
+    request = urllib.request.Request(BOARD_SCHEDULE_URL, headers={"Accept": "application/json"})
+    try:
+        response = open_url(request, timeout=BOARD_SCHEDULE_TIMEOUT)
+    except urllib.error.HTTPError as exc:
+        return "the board returned HTTP %s" % exc.code
+    except Exception:
+        return "the board is not answering"
+    try:
+        status = getattr(response, "status", None)
+        if status is None:
+            status = getattr(response, "code", 200)
+        raw = response.read(BOARD_SCHEDULE_MAX + 1)
+    except Exception:
+        return "the board is not answering"
+    finally:
+        close = getattr(response, "close", None)
+        if close is not None:
+            try:
+                close()
+            except Exception:
+                pass
+    if status != 200:
+        return "the board returned HTTP %s" % status
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) > BOARD_SCHEDULE_MAX:
+        return "the board did not return a schedule"
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, ValueError):
+        return "the board did not return a schedule"
+    days = data.get("days") if isinstance(data, dict) else None
+    if not isinstance(days, dict) or not days:
+        return "the board did not return a schedule"
+    return None
+
+
+def _sent_path(status_path):
+    path = Path(status_path)
+    return path.with_name(path.stem + "-sent.json")
+
+
+def _clear_board_failure_sent(args) -> bool:
+    """Drop the dedupe record for a board-only failure. True when one was open."""
+    status = _json_object(args.status)
+    if not status or status.get("slot") != "board" or status.get("result") != "fail":
+        return False
+    sent = _sent_path(args.status)
+    if sent.exists():
+        sent.unlink()
+    return True
+
+
+def _note_board_recovery(args, now) -> None:
+    """A quiet tick that finds the board up closes a board-only failure.
+
+    Another slot's status file is left as it was, so a TV result stays put.
+    """
+    if not _clear_board_failure_sent(args):
+        return
+    _write_status(args.status, {
+        "at": now.isoformat(timespec="seconds"),
+        "evidence": [],
+        "reason": "The board is answering.",
+        "result": "pass",
+        "slot": "board",
+    })
+
+
+def _emit_healthcheck(args, log, now, problems, evidence, reasons, slot_name, alert_ids) -> int:
+    """Write the status file and, on a new failure, the webhook. Same dedupe as before."""
+    result = "fail" if problems else "pass"
+    if problems:
+        reason = "Failed: " + "; ".join(problems)
+    elif reasons:
+        reason = " ".join(reasons)
+    else:
+        reason = "The check passed."
+    evidence = [redact_ips(str(item)) for item in evidence]
+    reason = redact_ips(reason)
+    payload = {"at": now.isoformat(timespec="seconds"), "evidence": evidence, "reason": reason,
+               "result": result, "slot": slot_name}
+    if alert_ids:
+        payload["alert_ids"] = alert_ids
+    _write_status(args.status, payload)
+    print("healthcheck %s: %s" % (slot_name, result))
+    sent_path = _sent_path(args.status)
+    if result == "pass":
+        if sent_path.exists():
+            sent_path.unlink()
+        return 0
+    fingerprint = hashlib.sha256(json.dumps(
+        {"evidence": evidence, "reason": reason, "result": result, "slot": slot_name},
+        sort_keys=True).encode("utf-8")).hexdigest()
+    previous = _json_object(sent_path) or {}
+    if previous.get("fingerprint") == fingerprint:
+        return 1
+    url, webhook_key, webhook_error = _webhook_url(args.webhook)
+    if webhook_error:
+        payload["evidence"] = evidence + [webhook_error]
+        payload["reason"] = reason + "; " + webhook_error
+        _write_status(args.status, payload)
+        return 1
+    if not url:
+        return 1
+    if not webhook_key:
+        _record_webhook_note(args, payload, evidence, reason, "webhook key missing", log)
+        return 1
+    body = {"evidence": evidence, "reason": reason, "result": result, "slot": slot_name,
+            "alert_ids": alert_ids}
+    try:
+        _post_json(url, body, webhook_key)
+    except urllib.error.HTTPError as exc:
+        # Status and a short snippet only. The key, the URL, and the request body stay out.
+        _record_webhook_note(args, payload, evidence, reason, _webhook_http_note(exc, url, webhook_key))
+        return 1
+    except Exception as exc:  # the URL is not included; delivery is retried next time
+        _record_webhook_note(args, payload, evidence, reason,
+                             "the webhook was not sent: %s" % exc.__class__.__name__)
+        return 1
+    sent_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = sent_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"fingerprint": fingerprint, "at": payload["at"]}, indent=1) + "\n", encoding="utf-8")
+    os.replace(tmp, sent_path)
+    return 1
+
+
 def _healthcheck_run(args, log) -> int:
     schedule = load_schedule(args.schedule or default_schedule_path())
     zone = schedule_zone(schedule)
@@ -2983,9 +3126,12 @@ def _healthcheck_run(args, log) -> int:
     # One call per run, so a later tick does not add a second alert for the same morning.
     probe = now.date() + dt.timedelta(days=1) if args.slot == "evening" else now.date()
     broken = times_file_broken(schedule, probe, now)
-    if auto and broken:
+    board_problem = board_schedule_problem()
+    if auto and broken and not board_problem:
         # The interval job asks again every few minutes. The alert is already recorded.
         # This pass does not POST and does not write another alert.
+        # A board that is up again clears only a board-only dedupe record.
+        _clear_board_failure_sent(args)
         _write_status(args.status, {"at": now.isoformat(timespec="seconds"), "evidence": [],
                                     "reason": BROKEN_TIMES_REASON, "result": "pass", "slot": "auto"})
         print("healthcheck: " + BROKEN_TIMES_REASON)
@@ -2993,6 +3139,9 @@ def _healthcheck_run(args, log) -> int:
     if auto:
         slots = morning_slots_due(now, schedule, ran_slots)
         if not slots:
+            if board_problem:
+                return _emit_healthcheck(args, log, now, [board_problem], [], [], "board", [])
+            _note_board_recovery(args, now)
             print("healthcheck: nothing due")
             return 0
     else:
@@ -3029,66 +3178,14 @@ def _healthcheck_run(args, log) -> int:
             continue
         alert_ids.append(alert_id(item))
         problems.append("unacknowledged alert %s: %s" % (alert_id(item), item.get("error")))
+    if board_problem:
+        problems.append(board_problem)
     if broken and not problems:
         reasons = [BROKEN_TIMES_REASON]
     if auto:
         save_ran_slots(args.ran, now.date(), ran_slots + slots)
-    result = "fail" if problems else "pass"
-    if problems:
-        reason = "Failed: " + "; ".join(problems)
-    elif reasons:
-        reason = " ".join(reasons)
-    else:
-        reason = "The check passed."
-    evidence = [redact_ips(str(item)) for item in evidence]
-    reason = redact_ips(reason)
     slot_name = args.slot or "+".join(slots)
-    payload = {"at": now.isoformat(timespec="seconds"), "evidence": evidence, "reason": reason,
-               "result": result, "slot": slot_name}
-    if alert_ids:
-        payload["alert_ids"] = alert_ids
-    _write_status(args.status, payload)
-    print("healthcheck %s: %s" % (slot_name, result))
-    if result == "pass":
-        sent_path = Path(args.status).with_name(Path(args.status).stem + "-sent.json")
-        if sent_path.exists():
-            sent_path.unlink()
-        return 0
-    fingerprint = hashlib.sha256(json.dumps(
-        {"evidence": evidence, "reason": reason, "result": result, "slot": slot_name},
-        sort_keys=True).encode("utf-8")).hexdigest()
-    sent_path = Path(args.status).with_name(Path(args.status).stem + "-sent.json")
-    previous = _json_object(sent_path) or {}
-    if previous.get("fingerprint") == fingerprint:
-        return 1
-    url, webhook_key, webhook_error = _webhook_url(args.webhook)
-    if webhook_error:
-        payload["evidence"] = evidence + [webhook_error]
-        payload["reason"] = reason + "; " + webhook_error
-        _write_status(args.status, payload)
-        return 1
-    if not url:
-        return 1
-    if not webhook_key:
-        _record_webhook_note(args, payload, evidence, reason, "webhook key missing", log)
-        return 1
-    body = {"evidence": evidence, "reason": reason, "result": result, "slot": slot_name,
-            "alert_ids": alert_ids}
-    try:
-        _post_json(url, body, webhook_key)
-    except urllib.error.HTTPError as exc:
-        # Status and a short snippet only. The key, the URL, and the request body stay out.
-        _record_webhook_note(args, payload, evidence, reason, _webhook_http_note(exc, url, webhook_key))
-        return 1
-    except Exception as exc:  # the URL is not included; delivery is retried next time
-        _record_webhook_note(args, payload, evidence, reason,
-                             "the webhook was not sent: %s" % exc.__class__.__name__)
-        return 1
-    sent_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = sent_path.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"fingerprint": fingerprint, "at": payload["at"]}, indent=1) + "\n", encoding="utf-8")
-    os.replace(tmp, sent_path)
-    return 1
+    return _emit_healthcheck(args, log, now, problems, evidence, reasons, slot_name, alert_ids)
 
 
 def healthcheck_command(args, log) -> int:
@@ -3167,7 +3264,7 @@ def build_parser() -> argparse.ArgumentParser:
     set_cmd.add_argument("which", help="weekday name (friday) or YYYY-MM-DD")
     set_cmd.add_argument("--alarm", required=True, help="HH:MM")
     set_cmd.add_argument("--leave", required=True, help="HH:MM, after the alarm")
-    h = sub.add_parser("healthcheck", help="read-only check of the kids' TVs and the job; sends nothing")
+    h = sub.add_parser("healthcheck", help="read-only check of the kids' TVs, the job, and the local board; sends nothing")
     h.add_argument("--slot", choices=HEALTH_SLOTS, default=None,
                    help="run this check now; omit it and a morning check runs only when it is due")
     h.add_argument("--now", help="ISO local time, for tests")

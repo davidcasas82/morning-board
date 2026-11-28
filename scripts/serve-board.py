@@ -10,7 +10,10 @@ outside the repo:
     ~/Library/Application Support/morning-board/quotes.json
 
 A missing quotes file is a 404. The server stays up and the clock page
-still loads. /weather.json is the Open-Meteo forecast, fetched here
+still loads. A client that connects and sends no request is dropped after
+30 seconds, and each request runs on a daemon thread, so a half-open
+connection cannot sit there until the process runs out of files.
+/weather.json is the Open-Meteo forecast, fetched here
 with a short timeout and cached for about 10 minutes. A failed refresh
 returns that cached copy and its age. While that copy is stale and
 Open-Meteo is down, the next tries wait longer each time, up to a cap.
@@ -198,9 +201,12 @@ class WeatherSource:
         return json.dumps(body).encode("utf-8")
 
 
-def make_handler(root: Path, quotes: Path, weather: WeatherSource):
+def make_handler(root: Path, quotes: Path, weather: WeatherSource, request_timeout: int = 30):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        # Idle and half-open clients are closed. Without this, each one keeps
+        # a thread and a file until the process hits its open-file limit.
+        timeout = request_timeout
 
         def do_GET(self):
             self._respond(include_body=True)
@@ -242,16 +248,21 @@ def make_handler(root: Path, quotes: Path, weather: WeatherSource):
                 self.wfile.write(body)
 
         def log_message(self, fmt, *args):
-            path = urlsplit(self.path).path
-            sys.stderr.write("%s %s\n" % (self.command, path))
+            # A timeout can fire before the request line exists.
+            command = getattr(self, "command", "") or "-"
+            raw_path = getattr(self, "path", "") or ""
+            path = urlsplit(raw_path).path
+            sys.stderr.write("%s %s\n" % (command, path))
 
     return Handler
 
 
-def bind(root: Path, quotes: Path, host: str = "0.0.0.0", port: int = PORT, weather: WeatherSource = None):
+def bind(root: Path, quotes: Path, host: str = "0.0.0.0", port: int = PORT, weather: WeatherSource = None,
+         request_timeout: int = 30):
     if weather is None:
         weather = WeatherSource()
-    server = ThreadingHTTPServer((host, port), make_handler(root, quotes, weather))
+    server = ThreadingHTTPServer((host, port), make_handler(root, quotes, weather, request_timeout))
+    server.daemon_threads = True
     return server
 
 
