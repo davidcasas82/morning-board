@@ -3014,6 +3014,23 @@ class NetcheckTargetsTests(unittest.TestCase):
         self.assertNotIn("t0ken", alert.read_text() + "".join(logs))
 
 
+class _BoardResponse:
+    """Local stand-in for a board HTTP response. No socket."""
+
+    def __init__(self, status, body):
+        self.status = status
+        self.code = status
+        self._body = body
+
+    def read(self, n=-1):
+        if n is None or n < 0:
+            return self._body
+        return self._body[:n]
+
+    def close(self):
+        return None
+
+
 class HealthcheckTests(unittest.TestCase):
     """Fixture logs and state only. Nothing under the real home, and no network."""
 
@@ -3100,7 +3117,7 @@ class HealthcheckTests(unittest.TestCase):
              "error": "no route", "at": "2026-11-14T11:22:00-08:00"},
         ]}))
 
-    def invoke(self, slot, now, urlopen=None, extra=()):
+    def invoke(self, slot, now, urlopen=None, extra=(), board=None):
         args = ["--config", str(self.config), "--config-dir", str(self.vizio),
                 "--log", str(self.log), "--state", str(self.state), "--alert", str(self.alert),
                 "--run-days", str(self.dir / "run-days.json"),
@@ -3115,7 +3132,20 @@ class HealthcheckTests(unittest.TestCase):
         def refuse(*_a, **_k):
             raise AssertionError("network")
 
-        opener = urlopen or refuse
+        downstream = urlopen or refuse
+
+        def opener(request, data=None, timeout=None):
+            # A healthy board by default, so the other checks are not failed by a live port.
+            if getattr(request, "full_url", "") == kt.BOARD_SCHEDULE_URL:
+                if board is not None:
+                    if timeout is None:
+                        return board(request)
+                    return board(request, timeout)
+                return _BoardResponse(200, b'{"days":{"monday":{"enabled":true}}}')
+            if timeout is None:
+                return downstream(request)
+            return downstream(request, timeout=timeout)
+
         with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err), \
                 mock.patch("urllib.request.urlopen", opener), \
                 mock.patch.object(kt.socket, "create_connection", side_effect=AssertionError("tv")):
@@ -3711,6 +3741,114 @@ class HealthcheckTests(unittest.TestCase):
         self.assertIn("webhook key missing", self.log.read_text(encoding="utf-8"))
         self.assertNotIn("alerts.example.test", out + status["reason"] + " ".join(status["evidence"]))
         self.assertFalse((self.dir / "kids-tv-alert-ack.json").exists())
+
+    def test_board_schedule_check_accepts_only_a_200_schedule(self):
+        self.assertEqual(kt.BOARD_SCHEDULE_URL, "http://127.0.0.1:8780/schedule.json")
+        self.assertLessEqual(kt.BOARD_SCHEDULE_TIMEOUT, 5)
+
+        def opener(status, body):
+            def open_url(request, timeout=None):
+                self.assertEqual(request.full_url, kt.BOARD_SCHEDULE_URL)
+                self.assertEqual(timeout, kt.BOARD_SCHEDULE_TIMEOUT)
+                return _BoardResponse(status, body)
+            return open_url
+
+        schedule = b'{"days":{"monday":{"enabled":true}}}'
+        self.assertIsNone(kt.board_schedule_problem(opener(200, schedule)))
+
+        def down(request, timeout=None):
+            raise OSError("down")
+
+        self.assertEqual(kt.board_schedule_problem(down), "the board is not answering")
+
+        def http_error(request, timeout=None):
+            raise urllib.error.HTTPError(request.full_url, 503, "no", {}, io.BytesIO(b""))
+
+        self.assertEqual(kt.board_schedule_problem(http_error), "the board returned HTTP 503")
+        self.assertEqual(kt.board_schedule_problem(opener(200, b"not-json")),
+                         "the board did not return a schedule")
+        self.assertEqual(kt.board_schedule_problem(opener(200, b"{}")),
+                         "the board did not return a schedule")
+        self.assertEqual(kt.board_schedule_problem(opener(200, b'{"days":{}}')),
+                         "the board did not return a schedule")
+        self.assertEqual(kt.board_schedule_problem(opener(404, schedule)),
+                         "the board returned HTTP 404")
+
+    def test_quiet_tick_reports_a_down_board_once_then_a_recovery(self):
+        self.write_run_days(dt.datetime(2026, 10, 30, 7, 30, tzinfo=LA))
+        self.ran.write_text(json.dumps({"date": "2026-10-30", "slots": ["morning-on"]}))
+        self.write_webhook()
+        posted = []
+
+        class Resp:
+            def read(self):
+                return b""
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        def urlopen(request, timeout=10):
+            self.assertEqual(request.full_url, "https://alerts.example.test/hook")
+            self.assertEqual(request.get_header("Authorization"), "Bearer fixture-webhook-key")
+            self.assertNotIn("fixture-webhook-key", request.data.decode("utf-8"))
+            posted.append(json.loads(request.data.decode("utf-8")))
+            return Resp()
+
+        def down(request, timeout=None):
+            raise OSError("down")
+
+        rc, out, status = self.invoke(None, "2026-10-30T07:30:00", urlopen=urlopen, board=down)
+        self.assertEqual(rc, 1)
+        self.assertNotIn("nothing due", out)
+        self.assertEqual(status["result"], "fail")
+        self.assertEqual(status["slot"], "board")
+        self.assertIn("the board is not answering", status["reason"])
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(posted[0]["slot"], "board")
+        self.assertEqual(posted[0]["result"], "fail")
+        self.assertNotIn("fixture-webhook-key", json.dumps(posted[0]))
+        self.assertEqual(json.loads(self.ran.read_text(encoding="utf-8"))["slots"], ["morning-on"])
+
+        rc, _out, status = self.invoke(None, "2026-10-30T07:35:00", urlopen=urlopen, board=down)
+        self.assertEqual(rc, 1)
+        self.assertEqual(status["result"], "fail")
+        self.assertEqual(len(posted), 1)
+
+        rc, out, status = self.invoke(None, "2026-10-30T07:40:00", urlopen=urlopen)
+        self.assertEqual(rc, 0)
+        self.assertIn("nothing due", out)
+        self.assertEqual(status["result"], "pass")
+        self.assertEqual(status["slot"], "board")
+        self.assertEqual(status["reason"], "The board is answering.")
+        self.assertEqual(len(posted), 1)
+        self.assertFalse((self.dir / "status-sent.json").exists())
+
+        rc, _out, status = self.invoke(None, "2026-10-30T07:45:00", urlopen=urlopen, board=down)
+        self.assertEqual(rc, 1)
+        self.assertEqual(status["result"], "fail")
+        self.assertEqual(len(posted), 2)
+
+    def test_a_passing_on_check_fails_when_the_board_is_down(self):
+        self.write_run_days(dt.datetime(2026, 10, 29, 6, 20, tzinfo=LA))
+        self.write_net("2026-10-29 06:00:00 8 targets ok")
+        self.write_log("2026-10-29 06:18:00 boys-room: power on sent",
+                       "2026-10-29 06:18:01 girls-room: power on sent",
+                       "2026-10-29 06:19:00 boys-room: cast sent",
+                       "2026-10-29 06:19:01 girls-room: cast sent")
+
+        def down(request, timeout=None):
+            raise OSError("down")
+
+        rc, _out, status = self.invoke("morning-on", "2026-10-29T06:20:00", board=down)
+        self.assertEqual(rc, 1)
+        self.assertEqual(status["result"], "fail")
+        self.assertEqual(status["slot"], "morning-on")
+        self.assertIn("the board is not answering", status["reason"])
+        self.assertNotIn("did not turn on", status["reason"])
+        self.assertNotIn("did not cast", status["reason"])
 
     def test_healthcheck_plists_cover_the_interval_and_the_evening(self):
         morning = plistlib.loads((ROOT / "launchd" / "com.davidcasas.morningboard.kids-tv-healthcheck.plist").read_bytes())

@@ -8,6 +8,7 @@ import importlib.util
 import json
 import plistlib
 import re
+import socket
 import subprocess
 import tempfile
 import threading
@@ -525,6 +526,74 @@ class BoardHostTests(unittest.TestCase):
                 "/kiosk.html%00.js",
             ):
                 self.assertEqual(raw(path), (404, b""), path)
+
+    def test_idle_connections_do_not_block_the_schedule(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            root = directory / "checkout"
+            root.mkdir()
+            body = b'{"days":{"monday":{"enabled":true}}}\n'
+            (root / "schedule.json").write_bytes(body)
+            quotes = directory / "quotes.json"
+
+            def start(request_timeout=None):
+                if request_timeout is None:
+                    server = serve.bind(root, quotes, "127.0.0.1", 0)
+                else:
+                    server = serve.bind(root, quotes, "127.0.0.1", 0, request_timeout=request_timeout)
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                self.addCleanup(server.shutdown)
+                self.addCleanup(server.server_close)
+                return server
+
+            def connect_idle(port):
+                deadline = time.time() + 5
+                last = None
+                while time.time() < deadline:
+                    sock = socket.socket()
+                    sock.settimeout(5)
+                    try:
+                        sock.connect(("127.0.0.1", port))
+                        return sock
+                    except OSError as exc:
+                        last = exc
+                        sock.close()
+                        time.sleep(0.01)
+                self.fail("idle connect: %s" % last)
+
+            server = start()
+            self.assertTrue(server.daemon_threads)
+            self.assertEqual(server.RequestHandlerClass.timeout, 30)
+            port = server.server_address[1]
+            with self.get(port, "/schedule.json") as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.read(), body)
+            idle = []
+            try:
+                for _ in range(64):
+                    sock = connect_idle(port)
+                    idle.append(sock)
+                    self.addCleanup(sock.close)
+                with self.get(port, "/schedule.json") as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.read(), body)
+            finally:
+                for sock in idle:
+                    sock.close()
+
+            quick = start(1)
+            self.assertEqual(quick.RequestHandlerClass.timeout, 1)
+            self.assertTrue(quick.daemon_threads)
+            qport = quick.server_address[1]
+            held = connect_idle(qport)
+            self.addCleanup(held.close)
+            started = time.time()
+            self.assertEqual(held.recv(1), b"")
+            self.assertLess(time.time() - started, 4)
+            with self.get(qport, "/schedule.json") as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.read(), body)
 
     def test_board_jobs_are_user_launch_agents(self):
         board = plistlib.loads((ROOT / "launchd" / "com.davidcasas.morningboard.board.plist").read_bytes())
